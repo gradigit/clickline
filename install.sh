@@ -119,12 +119,18 @@ troubleshoot_quota() {
   if command -v curl >/dev/null 2>&1; then printf '%s\n' "$(_green '✓')"; else printf '%s\n' "$(_red '✗')"; _fail 'Install curl: brew install curl (or apt install curl)'; return 1; fi
 
   _step 3 'Claude Code credentials'
-  local raw=""
+  local raw="" svc="Claude Code-credentials"
+  # A session started with CLAUDE_CONFIG_DIR has its own login, stored under
+  # a service suffixed with the first 8 hex chars of sha256(CLAUDE_CONFIG_DIR)
+  if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+    svc="$svc-$(printf '%s' "$CLAUDE_CONFIG_DIR" | { shasum -a 256 2>/dev/null || sha256sum; } | cut -c1-8)"
+  fi
   # macOS: Keychain
-  raw=$(security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null || true)
+  raw=$(security find-generic-password -s "$svc" -w 2>/dev/null || true)
   # Linux: credentials file
-  if [ -z "$raw" ] && [ -f "$HOME/.claude/.credentials.json" ]; then
-    raw=$(cat "$HOME/.claude/.credentials.json" 2>/dev/null || true)
+  local creds="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.credentials.json"
+  if [ -z "$raw" ] && [ -f "$creds" ]; then
+    raw=$(cat "$creds" 2>/dev/null || true)
   fi
   if [ -n "$raw" ]; then printf '%s\n' "$(_green '✓')"; else
     printf '%s\n' "$(_red '✗')"

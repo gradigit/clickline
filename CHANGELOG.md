@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Quota mixed between accounts** — with more than one Claude login (sessions started with different `CLAUDE_CONFIG_DIR`s), every session shared one set of quota files, so one account's usage and reset time showed in the other account's sessions, and the usage-API fallback always used the default login. Quota files, the fallback cache and its throttle are now kept per `CLAUDE_CONFIG_DIR`, and the fallback (and `install.sh --quota`) reads that session's own Keychain entry or credentials file. Sessions without `CLAUDE_CONFIG_DIR` keep the existing file names.
+
 ## v1.2.0 — 2026-11-04
 
 ### Fixed
