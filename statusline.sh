@@ -59,12 +59,28 @@ now_epoch=$(date +%s)
 # Directory for cache files (overridable for tests)
 CL_TMP="${CLICKLINE_TMP_DIR:-/tmp}"
 
+# ── Account ───────────────────────────────────────────────────────────────────
+# Each CLAUDE_CONFIG_DIR is its own login, and each login has its own quota.
+# Claude Code stores the OAuth credentials of a session started with
+# CLAUDE_CONFIG_DIR under the Keychain service "Claude Code-credentials-<first
+# 8 hex chars of sha256(CLAUDE_CONFIG_DIR)>" (plain "Claude Code-credentials"
+# without it), or in <config dir>/.credentials.json on Linux. Quota state shared
+# between sessions is keyed by the same suffix, so one account's usage never
+# shows in another account's sessions.
+CL_ACCT=""
+if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+  CL_ACCT=$(printf '%s' "$CLAUDE_CONFIG_DIR" | { shasum -a 256 2>/dev/null || sha256sum; } | cut -c1-8)
+fi
+CL_ACCT_SFX="${CL_ACCT:+-$CL_ACCT}"
+CL_KEYCHAIN_SVC="Claude Code-credentials$CL_ACCT_SFX"
+CL_CREDS_FILE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.credentials.json"
+
 # ── Quota data ────────────────────────────────────────────────────────────────
 # Preferred source: Claude Code's statusline input (.rate_limits, present after
 # the session's first API response on Claude.ai plans) — no network call.
 # Fallback for older Claude Code versions: the OAuth usage endpoint, cached
 # and throttled.
-QUOTA_CACHE="$CL_TMP/.claude-usage-cache"
+QUOTA_CACHE="$CL_TMP/.claude-usage-cache$CL_ACCT_SFX"
 QUOTA_TTL=${QUOTA_CACHE_TTL:-60}
 five_hr_used=""
 five_hr_reset=""
@@ -73,11 +89,12 @@ seven_day_reset=""
 
 # Each session only knows the quota as of its own last API response, so idle
 # sessions lag behind. Usage within a window only grows, so share the highest
-# value seen for the same window (same resets_at) across all sessions.
+# value seen for the same window (same resets_at) across all sessions of the
+# same account.
 # Usage: _quota_share <tag> <used> <resets_at> <window seconds>
 #        → prints "<used> <resets_at>"
 _quota_share() {
-  local f="$CL_TMP/.clickline-quota-$1" used="$2" reset="$3" s_reset=0 s_used=0
+  local f="$CL_TMP/.clickline-quota-$1$CL_ACCT_SFX" used="$2" reset="$3" s_reset=0 s_used=0
   case "$reset" in ''|*[!0-9]*) printf '%s %s' "$used" "$reset"; return ;; esac
   [ -f "$f" ] && read -r s_reset s_used < "$f"
   case "$s_reset" in ''|*[!0-9]*) s_reset=0 ;; esac
@@ -104,7 +121,7 @@ if [ "${SHOW_QUOTA:-true}" = "true" ] && { [ -n "$in_5h_used" ] || [ -n "$in_7d_
   [ -n "$in_5h_used" ] && read -r five_hr_used five_hr_reset <<< "$(_quota_share 5h "$in_5h_used" "$in_5h_reset" 18000)"
   [ -n "$in_7d_used" ] && read -r seven_day_used seven_day_reset <<< "$(_quota_share 7d "$in_7d_used" "$in_7d_reset" 604800)"
 elif [ "${SHOW_QUOTA:-true}" = "true" ]; then
-  QUOTA_ATTEMPT="$CL_TMP/.claude-usage-attempt"
+  QUOTA_ATTEMPT="$CL_TMP/.claude-usage-attempt$CL_ACCT_SFX"
   _fetch_usage() {
     # Throttle shared by all sessions ("<last attempt> <consecutive failures>"):
     # QUOTA_TTL after a success, doubling per failure up to 1h, so a failing
@@ -119,13 +136,13 @@ elif [ "${SHOW_QUOTA:-true}" = "true" ]; then
     echo "$now_epoch $(( fails + 1 ))" > "$QUOTA_ATTEMPT"   # a failure until it succeeds
     local token raw
     # macOS: Keychain
-    raw=$(security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null || true)
+    raw=$(security find-generic-password -s "$CL_KEYCHAIN_SVC" -w 2>/dev/null || true)
     if [ -n "$raw" ]; then
       token=$(echo "$raw" | jq -r '.claudeAiOauth.accessToken // empty' 2>/dev/null)
     fi
     # Linux: credentials file
-    if [ -z "$token" ] && [ -f "$HOME/.claude/.credentials.json" ]; then
-      token=$(jq -r '.claudeAiOauth.accessToken // empty' "$HOME/.claude/.credentials.json" 2>/dev/null)
+    if [ -z "$token" ] && [ -f "$CL_CREDS_FILE" ]; then
+      token=$(jq -r '.claudeAiOauth.accessToken // empty' "$CL_CREDS_FILE" 2>/dev/null)
     fi
     [ -z "$token" ] && return 1
     local resp

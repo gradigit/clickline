@@ -8,6 +8,7 @@ TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/clickline-stdin-test.XXXXXX")
 trap 'rm -rf "$TMPDIR"' EXIT
 
 export HOME="$TMPDIR/home"
+unset CLAUDE_CONFIG_DIR   # the default account, unless a test sets it
 export CLICKLINE_TMP_DIR="$TMPDIR/cache"   # keep the real /tmp caches untouched
 mkdir -p "$HOME/.claude" "$CLICKLINE_TMP_DIR"
 export GIT_CONFIG_GLOBAL="$TMPDIR/gitconfig" GIT_CONFIG_NOSYSTEM=1
@@ -98,6 +99,36 @@ check_eq "bad saved reset is replaced" "$(cat "$CLICKLINE_TMP_DIR/.clickline-quo
 printf '%s 41\n' "$((NOW+18000+7200))" > "$CLICKLINE_TMP_DIR/.clickline-quota-5h"
 out=$(render "$PLAIN" "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":20,\"resets_at\":$(T 3600)}}}")
 check "saved 5h reset beyond the window is ignored" "$out" "80%"
+
+# ── Quota kept apart per account (CLAUDE_CONFIG_DIR) ────────────────────────
+rm -f "$CLICKLINE_TMP_DIR"/.clickline-quota-*
+ACCT_A="$TMPDIR/claude-a"; ACCT_B="$TMPDIR/claude-b"
+SFX_B=$(printf '%s' "$ACCT_B" | { shasum -a 256 2>/dev/null || sha256sum; } | cut -c1-8)
+render "$PLAIN" "{\"rate_limits\":{\"seven_day\":{\"used_percentage\":80,\"resets_at\":$W2}}}" >/dev/null
+CLAUDE_CONFIG_DIR="$ACCT_A" render "$PLAIN" "{\"rate_limits\":{\"seven_day\":{\"used_percentage\":70,\"resets_at\":$W2}}}" >/dev/null
+out=$(CLAUDE_CONFIG_DIR="$ACCT_B" render "$PLAIN" "{\"rate_limits\":{\"seven_day\":{\"used_percentage\":10,\"resets_at\":$W1}}}")
+check "other accounts' later window is not shown" "$out" "90%"
+check_eq "account B saves its own window" "$(cat "$CLICKLINE_TMP_DIR/.clickline-quota-7d-$SFX_B")" "$W1 10"
+check_eq "default account keeps the unsuffixed file" "$(cat "$CLICKLINE_TMP_DIR/.clickline-quota-7d")" "$W2 80"
+out=$(render "$PLAIN" "{\"rate_limits\":{\"seven_day\":{\"used_percentage\":5,\"resets_at\":$W1}}}")
+check "default account still shares its own newer window" "$out" "20%"
+
+# Fallback reads the session's own login and throttles/caches per account
+SEC_ARGS="$TMPDIR/security-args"
+cp "$FAKEBIN/security" "$TMPDIR/security.orig"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s"\nexit 1\n' "$SEC_ARGS" > "$FAKEBIN/security"
+mkdir -p "$ACCT_B"; printf '{"claudeAiOauth":{"accessToken":"t"}}' > "$ACCT_B/.credentials.json"
+: > "$CALLS"
+CLAUDE_CONFIG_DIR="$ACCT_B" render "$PLAIN" >/dev/null
+check "fallback asks Keychain for the account's own service" "$(cat "$SEC_ARGS")" "-s Claude Code-credentials-$SFX_B -w"
+check_eq "fallback uses the account's credentials file" "$(calls curl)" "1"
+check_eq "fallback throttle is per account" "$( [ -f "$CLICKLINE_TMP_DIR/.claude-usage-attempt-$SFX_B" ] && echo yes || echo no)" "yes"
+check_eq "default account's throttle untouched" "$( [ -f "$CLICKLINE_TMP_DIR/.claude-usage-attempt" ] && echo yes || echo no)" "no"
+printf '%s {"five_hour":null,"seven_day":{"utilization":80.0,"resets_at":"2030-01-01T00:00:00+00:00"}}\n' "$((NOW-5))" > "$CLICKLINE_TMP_DIR/.claude-usage-cache"
+out=$(CLAUDE_CONFIG_DIR="$ACCT_B" render "$PLAIN")
+check "default account's cached usage not shown to another account" "$out" "20%" absent
+cp "$TMPDIR/security.orig" "$FAKEBIN/security"
+rm -f "$CLICKLINE_TMP_DIR"/.claude-usage-*
 
 # ── Quota fallback (no rate_limits): throttled, backs off ────────────────────
 rm -f "$CLICKLINE_TMP_DIR"/.clickline-quota-*
