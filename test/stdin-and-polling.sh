@@ -88,7 +88,7 @@ check_eq "stdin quota makes no API call" "$(calls curl)" "0"
 W1=$((NOW+300000)); W2=$((NOW+500000))
 render "$PLAIN" "{\"rate_limits\":{\"seven_day\":{\"used_percentage\":50,\"resets_at\":$W1}}}" >/dev/null
 out=$(render "$PLAIN" "{\"rate_limits\":{\"seven_day\":{\"used_percentage\":30,\"resets_at\":$W1}}}")
-check "idle session shows the highest usage seen in the window" "$out" "50%"
+check "without response times, the highest usage in the window wins" "$out" "50%"
 render "$PLAIN" "{\"rate_limits\":{\"seven_day\":{\"used_percentage\":5,\"resets_at\":$W2}}}" >/dev/null
 out=$(render "$PLAIN" "{\"rate_limits\":{\"seven_day\":{\"used_percentage\":50,\"resets_at\":$W1}}}")
 check "session from an older window shows the newer window" "$out" "95%"
@@ -99,6 +99,24 @@ check_eq "bad saved reset is replaced" "$(cat "$CLICKLINE_TMP_DIR/.clickline-quo
 printf '%s 41\n' "$((NOW+18000+7200))" > "$CLICKLINE_TMP_DIR/.clickline-quota-5h"
 out=$(render "$PLAIN" "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":20,\"resets_at\":$(T 3600)}}}")
 check "saved 5h reset beyond the window is ignored" "$out" "80%"
+
+# ── Most recent response wins ────────────────────────────────────────────────
+rm -f "$CLICKLINE_TMP_DIR"/.clickline-quota-* "$CLICKLINE_TMP_DIR"/.clickline-reply-*
+# session <id> <used> <api ms>
+session() {
+  render "$PLAIN" "{\"session_id\":\"$1\",\"transcript_path\":\"$TMPDIR/$1.jsonl\",\"cost\":{\"total_api_duration_ms\":$3},
+    \"rate_limits\":{\"seven_day\":{\"used_percentage\":$2,\"resets_at\":$W1}}}"
+}
+touch -t 202001010000 "$TMPDIR/idle.jsonl"; touch "$TMPDIR/live.jsonl"
+printf '%s 100\n' "$W1" > "$CLICKLINE_TMP_DIR/.clickline-quota-7d"   # stuck value from an older clickline
+check "a dated response replaces a stuck saved value" "$(session live 90 100)" "10%"
+check "idle session shows the latest response, not its own" "$(session idle 58 900)" "10%"
+touch "$TMPDIR/idle.jsonl"   # typing in it touches the transcript before any response
+check "a touched transcript doesn't make old usage new" "$(session idle 58 900)" "10%"
+sleep 1.1
+check "usage can drop within a window" "$(session idle 40 950.6)" "60%"
+check "the other session follows" "$(session live 90 100)" "60%"
+check_eq "nothing is rewritten while idle" "$(cat "$CLICKLINE_TMP_DIR/.clickline-reply-idle" | cut -d' ' -f1)" "950"
 
 # ── Quota kept apart per account (CLAUDE_CONFIG_DIR) ────────────────────────
 rm -f "$CLICKLINE_TMP_DIR"/.clickline-quota-*

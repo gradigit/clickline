@@ -22,6 +22,8 @@ eval "$(echo "$input" | jq -r '
   @sh "thinking_enabled=\(.model.thinking_enabled // .thinking.enabled // "")",
   @sh "reasoning_effort=\(.model.reasoning_effort // .effort.level // "")",
   @sh "transcript_path=\(.transcript_path // "")",
+  @sh "session_id=\(.session_id // "")",
+  @sh "api_ms=\(.cost.total_api_duration_ms // "" | if type == "number" then floor else "" end)",
   @sh "ver=\(.version // "")",
   @sh "in_5h_used=\(if .rate_limits.five_hour.used_percentage != null then (.rate_limits.five_hour.used_percentage | floor) else "" end)",
   @sh "in_5h_reset=\(.rate_limits.five_hour.resets_at // "")",
@@ -88,35 +90,71 @@ seven_day_used=""
 seven_day_reset=""
 
 # Each session only knows the quota as of its own last API response, so idle
-# sessions lag behind. Usage within a window only grows, so share the highest
-# value seen for the same window (same resets_at) across all sessions of the
-# same account.
+# sessions lag behind. Usage can also drop within a window, so the highest value
+# isn't always right: share the one from the most recent response across all
+# sessions of the same account.
+
+# Prints when this session last got a response, or 0 if that's unknown. The
+# current time won't do, because idle sessions render too. API time only grows
+# when a response arrives; the first time a session is seen, its transcript's
+# modification time stands in.
+_last_reply() {
+  local f s_ms="" s_date="" date=0
+  if [ -n "$transcript_path" ] && [ -f "$transcript_path" ]; then
+    # GNU first: BSD stat rejects -c, but GNU stat accepts -f with another meaning
+    date=$(stat -c %Y "$transcript_path" 2>/dev/null || stat -f %m "$transcript_path" 2>/dev/null)
+    case "$date" in ''|*[!0-9]*) date=0 ;; esac
+    [ "$date" -gt "$now_epoch" ] && date=$now_epoch
+  fi
+  case "$session_id" in ''|*[!A-Za-z0-9-]*) printf '%s' "$date"; return ;; esac
+  case "$api_ms" in ''|*[!0-9]*) printf '%s' "$date"; return ;; esac
+  f="$CL_TMP/.clickline-reply-$session_id"
+  [ -f "$f" ] && read -r s_ms s_date < "$f"
+  case "$s_ms" in *[!0-9]*) s_ms="" ;; esac
+  case "$s_date" in ''|*[!0-9]*) s_ms="" ;; esac
+  if [ -n "$s_ms" ]; then
+    if [ "$api_ms" -eq "$s_ms" ]; then printf '%s' "$s_date"; return; fi
+    [ "$api_ms" -gt "$s_ms" ] && date=$now_epoch
+  fi
+  printf '%s %s\n' "$api_ms" "$date" > "$f.$$" && mv -f "$f.$$" "$f"
+  printf '%s' "$date"
+}
+
+# The most recent response wins. With equal or unknown times, the later window
+# wins, then the higher usage.
 # Usage: _quota_share <tag> <used> <resets_at> <window seconds>
 #        → prints "<used> <resets_at>"
 _quota_share() {
-  local f="$CL_TMP/.clickline-quota-$1$CL_ACCT_SFX" used="$2" reset="$3" s_reset=0 s_used=0
+  local f="$CL_TMP/.clickline-quota-$1$CL_ACCT_SFX" used="$2" reset="$3" date="$in_reply" s_reset=0 s_used=0 s_date=0
   case "$reset" in ''|*[!0-9]*) printf '%s %s' "$used" "$reset"; return ;; esac
-  [ -f "$f" ] && read -r s_reset s_used < "$f"
+  [ -f "$f" ] && read -r s_reset s_used s_date < "$f"
   case "$s_reset" in ''|*[!0-9]*) s_reset=0 ;; esac
   case "$s_used" in ''|*[!0-9]*) s_used=0 ;; esac
+  case "$s_date" in ''|*[!0-9]*) s_date=0 ;; esac
   # A window resets at most one window length from now (plus an hour for
   # clock skew). A saved reset later than that is bad data (e.g. a test
   # fixture), and since the latest reset wins it would otherwise stick forever.
   if [ "$s_reset" -gt $(( now_epoch + $4 + 3600 )) ]; then
-    s_reset=0; s_used=0
+    s_reset=0; s_used=0; s_date=0
   fi
-  if [ "$s_reset" -gt "$reset" ]; then
-    used=$s_used; reset=$s_reset        # this session's data predates the current window
-  elif [ "$s_reset" -eq "$reset" ] && [ "$s_used" -gt "$used" ]; then
-    used=$s_used                         # another session has seen newer usage
+  if [ "$s_date" -gt "$date" ]; then
+    used=$s_used; reset=$s_reset; date=$s_date   # another session heard back more recently
+  elif [ "$s_date" -eq "$date" ]; then
+    if [ "$s_reset" -gt "$reset" ]; then
+      used=$s_used; reset=$s_reset
+    elif [ "$s_reset" -eq "$reset" ] && [ "$s_used" -gt "$used" ]; then
+      used=$s_used
+    fi
   fi
-  if [ "$reset" != "$s_reset" ] || [ "$used" != "$s_used" ]; then
-    printf '%s %s\n' "$reset" "$used" > "$f.$$" && mv -f "$f.$$" "$f"
+  if [ "$reset" != "$s_reset" ] || [ "$used" != "$s_used" ] || [ "$date" != "$s_date" ]; then
+    if [ "$date" -gt 0 ]; then printf '%s %s %s\n' "$reset" "$used" "$date"
+    else printf '%s %s\n' "$reset" "$used"; fi > "$f.$$" && mv -f "$f.$$" "$f"
   fi
   printf '%s %s' "$used" "$reset"
 }
 
 if [ "${SHOW_QUOTA:-true}" = "true" ] && { [ -n "$in_5h_used" ] || [ -n "$in_7d_used" ]; }; then
+  in_reply=$(_last_reply)
   # Either window may be absent (e.g. plans without a 5-hour limit)
   [ -n "$in_5h_used" ] && read -r five_hr_used five_hr_reset <<< "$(_quota_share 5h "$in_5h_used" "$in_5h_reset" 18000)"
   [ -n "$in_7d_used" ] && read -r seven_day_used seven_day_reset <<< "$(_quota_share 7d "$in_7d_used" "$in_7d_reset" 604800)"
