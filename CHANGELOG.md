@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Fixed
+- **Quota stuck at an old high value** — the highest usage seen in a window was shared between sessions, but usage can also drop within a window, so the statusline could stay at 0% left until the reset. The value from the most recent response is shared now, dated by the session's API time, or by its transcript's modification time the first time a session is seen.
 - **Quota mixed between accounts** — with more than one Claude login (sessions started with different `CLAUDE_CONFIG_DIR`s), every session shared one set of quota files, so one account's usage and reset time showed in the other account's sessions, and the usage-API fallback always used the default login. Quota files, the fallback cache and its throttle are now kept per `CLAUDE_CONFIG_DIR`, and the fallback (and `install.sh --quota`) reads that session's own Keychain entry or credentials file. Sessions without `CLAUDE_CONFIG_DIR` keep the existing file names.
 
 ## v1.2.0 — 2026-11-04
